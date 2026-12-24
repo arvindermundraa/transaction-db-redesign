@@ -6,7 +6,7 @@ same 1M+ synthetic transactions so the speedup is measured, not estimated.
 
 ## Results
 
-PostgreSQL 17.5, 1,050,000 transactions, 50,000 accounts, 37 monthly partitions, laptop-class
+PostgreSQL 17.5, 1,050,000 transactions, 50,000 accounts, 36 monthly partitions plus a default, laptop-class
 machine. Each run appends 10,000 new transactions and then syncs balances (5 runs, median).
 Full output: [`results/benchmark.md`](results/benchmark.md).
 
