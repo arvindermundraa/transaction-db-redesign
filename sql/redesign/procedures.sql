@@ -9,9 +9,26 @@ DECLARE
     max_id   BIGINT;
     end_id   BIGINT;
 BEGIN
+    -- The steps below need each statement to see what has committed before it.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'sync_balances must run at READ COMMITTED'
+            USING ERRCODE = 'invalid_transaction_state';
+    END IF;
+
     SELECT last_txn_id INTO start_id FROM ledger.sync_state FOR UPDATE;
-    SELECT COALESCE(MAX(txn_id), start_id) INTO max_id
-      FROM ledger.transactions WHERE txn_id > start_id;
+
+    -- txn_ids are handed out at insert but become visible at commit, so a lower id can appear
+    -- after a higher one and would be skipped for good. The SHARE lock waits for open writers;
+    -- once it is granted, every id up to max_id is either committed or rolled back. Undoing the
+    -- block releases the lock (variables keep their values), so writers don't wait for the sync.
+    BEGIN
+        LOCK TABLE ledger.transactions IN SHARE MODE;
+        SELECT COALESCE(MAX(txn_id), start_id) INTO max_id
+          FROM ledger.transactions WHERE txn_id > start_id;
+        RAISE EXCEPTION USING ERRCODE = 'LSYNC';
+    EXCEPTION WHEN SQLSTATE 'LSYNC' THEN
+        NULL;
+    END;
 
     WHILE start_id < max_id LOOP
         end_id := LEAST(start_id + batch_size, max_id);
@@ -58,14 +75,16 @@ BEGIN
         RAISE EXCEPTION 'debit % must be negative', NEW.txn_type USING ERRCODE = 'check_violation';
     END IF;
     IF NEW.amount < 0 THEN
+        -- Lock first, then read in a new statement: only that sees what a concurrent withdrawal
+        -- or sync committed while this one waited for the lock.
+        PERFORM 1 FROM ledger.accounts WHERE account_id = NEW.account_id FOR UPDATE;
         SELECT a.balance + a.overdraft_limit + COALESCE((
                    SELECT SUM(t.amount) FROM ledger.transactions t
                     WHERE t.account_id = NEW.account_id
                       AND t.txn_id > (SELECT last_txn_id FROM ledger.sync_state)), 0)
           INTO available
           FROM ledger.accounts a
-         WHERE a.account_id = NEW.account_id
-           FOR UPDATE;
+         WHERE a.account_id = NEW.account_id;
         IF available + NEW.amount < 0 THEN
             RAISE EXCEPTION 'insufficient funds on account %', NEW.account_id
                 USING ERRCODE = 'check_violation';

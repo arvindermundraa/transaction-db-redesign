@@ -21,7 +21,8 @@ reconciliation check confirms both designs produce identical balances for all 50
    account, range on time, already in the output order.
 4. **Integrity.** Foreign key, CHECK constraints, and a BEFORE INSERT trigger: credits must be positive,
    debits negative, and a debit cannot exceed balance + unsynced activity + overdraft limit. The trigger
-   locks the account row (`FOR UPDATE`) so two concurrent withdrawals cannot both pass.
+   locks the account row (`FOR UPDATE`) and then reads the balance in a new statement, so two concurrent
+   withdrawals cannot both pass.
 5. **Proof.** `balance_drift()` recomputes every balance from scratch and lists mismatches. The
    benchmark also compares legacy and redesign balances account by account: 0 differences.
 
@@ -34,6 +35,11 @@ here); the win is that it no longer reads a million rows to do it.
 **Why is txn_id not the primary key on its own?** PostgreSQL requires the partition key in every
 unique constraint on a partitioned table, so the key is `(txn_id, txn_ts)`, with a separate index on
 `txn_id` for the watermark range scan.
+
+**What if a transaction with a lower txn_id commits after a higher one?** Ids are assigned at insert, not
+at commit, so a plain `MAX(txn_id)` watermark could pass an open transaction and skip it forever. Sync
+briefly takes a SHARE lock on the ledger, which waits for open writers, reads the maximum, and releases
+the lock before it updates balances.
 
 **What happens if sync crashes halfway?** Each batch updates balances and the watermark in the same
 transaction, so a crash leaves a consistent state, and the next run resumes from the watermark.

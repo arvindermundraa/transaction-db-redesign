@@ -2,6 +2,8 @@
     export DATABASE_URL=postgresql://postgres@localhost:5432/postgres
 """
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
@@ -124,3 +126,76 @@ def test_legacy_and_redesign_agree(db):
     diff = db.execute("""SELECT count(*) FROM legacy.accounts l JOIN ledger.accounts n USING (account_id)
                           WHERE l.balance <> n.balance""").fetchone()[0]
     assert diff == 0
+
+
+def run_until_blocked(db, pool, sql):
+    """Run sql on its own connection in a thread; return once it finishes or waits for a lock."""
+    conn = psycopg.connect(DSN, autocommit=True)
+    pid = conn.info.backend_pid
+
+    def work():
+        with conn:
+            conn.execute(sql)
+
+    future = pool.submit(work)
+    deadline = time.monotonic() + 10
+    while not future.done() and time.monotonic() < deadline:
+        waiting = db.execute("SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = %s",
+                             (pid,)).fetchone()
+        if waiting and waiting[0]:
+            break
+        time.sleep(0.02)
+    return future
+
+
+def test_sync_does_not_skip_a_transaction_that_commits_late(db):
+    with ThreadPoolExecutor() as pool, psycopg.connect(DSN) as slow:
+        post(slow, 1, 100, "DEPOSIT")     # lower txn_id, still open
+        post(db, 2, 40, "DEPOSIT")        # higher txn_id, committed first
+        sync = run_until_blocked(db, pool, "CALL ledger.sync_balances()")
+        slow.commit()
+        sync.result(timeout=10)
+    db.execute("CALL ledger.sync_balances()")
+    assert (balance(db, 1), balance(db, 2)) == (100, 40)
+    assert db.execute("SELECT count(*) FROM ledger.balance_drift()").fetchone()[0] == 0
+
+
+def test_sync_does_not_block_writers_while_it_updates_balances(db):
+    post(db, 1, 100, "DEPOSIT")
+    with psycopg.connect(DSN) as syncing:
+        syncing.execute("CALL ledger.sync_balances()")   # its transaction stays open
+        db.execute("SET lock_timeout = '2s'")
+        post(db, 2, 40, "DEPOSIT")
+    db.execute("CALL ledger.sync_balances()")
+    assert (balance(db, 1), balance(db, 2)) == (100, 40)
+
+
+def test_sync_refuses_a_stale_snapshot(db):
+    with psycopg.connect(DSN) as conn:
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        with pytest.raises(psycopg.errors.InvalidTransactionState):
+            conn.execute("CALL ledger.sync_balances()")
+
+
+def test_concurrent_withdrawals_cannot_both_spend_the_balance(db):
+    post(db, 1, 100, "DEPOSIT")
+    with ThreadPoolExecutor() as pool, psycopg.connect(DSN) as first:
+        post(first, 1, -100, "WITHDRAWAL")
+        second = run_until_blocked(
+            db, pool, "INSERT INTO ledger.transactions (account_id, amount, txn_type, txn_ts) "
+                      "VALUES (1, -100, 'WITHDRAWAL', '2025-03-15')")
+        first.commit()
+        with pytest.raises(psycopg.errors.CheckViolation, match="insufficient funds"):
+            second.result(timeout=10)
+
+
+def test_withdrawal_during_a_sync_counts_each_transaction_once(db):
+    post(db, 1, 100, "DEPOSIT")
+    with ThreadPoolExecutor() as pool, psycopg.connect(DSN) as syncing:
+        syncing.execute("CALL ledger.sync_balances()")
+        withdrawal = run_until_blocked(
+            db, pool, "INSERT INTO ledger.transactions (account_id, amount, txn_type, txn_ts) "
+                      "VALUES (1, -200, 'WITHDRAWAL', '2025-03-15')")
+        syncing.commit()
+        with pytest.raises(psycopg.errors.CheckViolation, match="insufficient funds"):
+            withdrawal.result(timeout=10)

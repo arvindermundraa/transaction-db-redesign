@@ -36,7 +36,7 @@ plus a default partition for out-of-range dates.
 docker compose up -d                     # PostgreSQL 17 on localhost:5432
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://postgres@localhost:5432/postgres
-pytest -q                                # 14 correctness tests
+pytest -q                                # 19 correctness tests
 python bench/benchmark.py --dsn $DATABASE_URL   # ~1 min; writes results/
 ```
 
@@ -49,6 +49,10 @@ container on every push.
   triggers (`session_replication_role = replica`), the same way a nightly import would.
 - The primary key must include the partition key, so it is `(txn_id, txn_ts)`; a separate index on
   `txn_id` keeps watermark lookups fast.
+- A sync waits for open write transactions before it picks its watermark, otherwise one that commits
+  late would be skipped. New writes queue behind that wait, then continue while the sync runs, so keep
+  write transactions short (or set `lock_timeout` for the sync).
+- Sync and the overdraft check expect PostgreSQL's default READ COMMITTED isolation.
 - Balances are eventually consistent between syncs; the overdraft trigger includes unsynced rows so
   the business rule still holds in between.
 - Written in PL/pgSQL (PostgreSQL). The same design maps to Oracle PL/SQL with interval partitioning.
